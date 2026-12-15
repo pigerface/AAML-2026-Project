@@ -139,6 +139,7 @@ module Exec(
     ,input wire MUL_done_i
     ,input wire DIV_done_i
     ,input wire NPU_done_i
+    ,input wire mem_accept_i   // MEM.v's mem_accept_o
     //,input wire SYS_done_i
     
     ,output wire EX_done_o
@@ -300,7 +301,9 @@ assign NPU_start_o = EX_start_o && is_npu_o;
 wire is_mem_op_w = mem_wr_en_o || mem_rd_en_o
                 || (mem_ctrl_o[1:0] == 2'b11)      // Zicbom cbo.*
                 || (mem_ctrl_o[2:1] == 2'b11);     // fence.i
-assign mem_req_o = EX_start_o && is_mem_op_w;
+// A memory op may wait in EX (any cycle, not only the first) until MEM
+// accepts it, instead of being held in ID by a hit-dependent admission check.
+assign mem_req_o = pc_valid_o && is_impl_o && is_mem_op_w && mem_accept_i;
 
 // Load/store address + byte mask + rotated store-data =====
 // decode mirrors lsu.v's former lb_inst/lh_inst/.../sw_inst (now computed here, one cycle earlier)
@@ -396,8 +399,10 @@ BranchUnit m_Branch(
     .is_br(is_br_o),
     .is_j(is_j_o),
     .cmp_op(cmp_op_o),
-    .reg_rd_data1(reg_fwd_data1_o),
-    .reg_rd_data2(reg_fwd_data2_o),
+    // A branch leaves EX on its first cycle (Br_done), where started=0
+    // and reg_fwd_data*_o equals current_fwd_data*: skip that mux.
+    .reg_rd_data1(current_fwd_data1),
+    .reg_rd_data2(current_fwd_data2),
 
     .br_taken(br_taken_o)
 );

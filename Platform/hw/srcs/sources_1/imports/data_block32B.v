@@ -44,14 +44,14 @@ module data_block32B(
     always@(*)begin
         for(i = 0; i < 8 ; i = i + 1)begin
             if(cpu_wr)begin
-                wea[i] = word_ena[i] ? mask : 0;
-                data_i[i] = word_ena[i] ? cpu_data_i : 0; end
+                wea[i] = word_ena[i] ? mask : 0; end
             else if(mem_wr)begin
-                wea[i] = 4'hf;
-                data_i[i] = mem_data_i[i*32 + 31 -: 32]; end
+                wea[i] = 4'hf; end
             else begin
-            wea[i] = 4'b0000;
-            data_i[i] = 32'h00000000; end
+            wea[i] = 4'b0000; end
+            // Timing fix: data_i does not wait for the hit compare behind
+            // cpu_wr; wea alone selects the bytes that are written.
+            data_i[i] = mem_wr ? mem_data_i[i*32 + 31 -: 32] : cpu_data_i;
         end 
     end    
 

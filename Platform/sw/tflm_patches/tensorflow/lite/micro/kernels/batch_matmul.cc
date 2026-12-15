@@ -26,6 +26,7 @@ limitations under the License.
 #include "tensorflow/lite/kernels/internal/types.h"
 #include "tensorflow/lite/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
+#include "tensorflow/lite/micro/kernels/npu_plan.h"
 #include "tensorflow/lite/micro/micro_log.h"
 
 namespace tflite {
@@ -393,13 +394,14 @@ TfLiteStatus BatchMatMulPrepare(TfLiteContext* context, TfLiteNode* node) {
   return status;
 }
 
+// npu_node: the node index when the NPU plan is on, else -1.
 TfLiteStatus EvalInt8(TfLiteContext* context, const OpData& data,
                       const RuntimeShape& lhs_shape,
                       const TfLiteEvalTensor& lhs,
                       const RuntimeShape& rhs_shape,
                       const TfLiteEvalTensor& rhs,
                       const RuntimeShape& output_shape,
-                      TfLiteEvalTensor* output) {
+                      TfLiteEvalTensor* output, int npu_node) {
   TF_LITE_ENSURE(context, data.quantization != nullptr);
   // Reuse params struct from FullyConnected Op.
   FullyConnectedParams op_params;
@@ -415,6 +417,17 @@ TfLiteStatus EvalInt8(TfLiteContext* context, const OpData& data,
   op_params.rhs_cacheable = data.rhs_is_constant_tensor;
 
   // Note we pass RHS args first, LHS args second. See note for Eval.
+  if (npu_node >= 0) {
+    if (!reference_ops::NpuBatchMatMul<int8_t, int32_t>(
+            op_params, rhs_shape, tflite::micro::GetTensorData<int8_t>(&rhs),
+            lhs_shape, tflite::micro::GetTensorData<int8_t>(&lhs),
+            output_shape, tflite::micro::GetTensorData<int8_t>(output),
+            npu_node, 2 * NPU_HIDDEN)) {
+      MicroPrintf("NPU BATCH_MATMUL timed out (node %d)", npu_node);
+      return kTfLiteError;
+    }
+    return kTfLiteOk;
+  }
   reference_ops::BatchMatMul<int8_t, int32_t>(
       op_params, rhs_shape, tflite::micro::GetTensorData<int8_t>(&rhs),
       lhs_shape, tflite::micro::GetTensorData<int8_t>(&lhs), output_shape,
@@ -467,6 +480,14 @@ TfLiteStatus EvalInt16(TfLiteContext* context, const OpData& data,
 TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
   EvalOpContext op_context(context, node);
   OpData* op_data = op_context.op_data;
+  const int index = npu::PlanNodeIndex(context, node);
+  if (index >= 0 && !npu::CpuAttention()) {
+    const auto& q = *op_data->quantization;
+    reference_ops::NpuAttentionBatchMatMul(
+        index, q.output_multiplier, q.output_shift,
+        q.output_zero_point, q.rhs_zero_point);
+    return kTfLiteOk;
+  }
   const TfLiteEvalTensor* lhs = op_context.lhs;
   const TfLiteEvalTensor* rhs = op_context.rhs;
   TfLiteEvalTensor* output = op_context.output;
@@ -535,7 +556,7 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
     case kTfLiteInt8:
       return EvalInt8(context, *op_data, lhs_shape, *lhs_tensor, rhs_shape,
                       *rhs_tensor, tflite::micro::GetTensorShape(output),
-                      output);
+                      output, index);
     case kTfLiteInt16:
       return EvalInt16(context, *op_data, lhs_shape, *lhs_tensor, rhs_shape,
                        *rhs_tensor, tflite::micro::GetTensorShape(output),
@@ -551,8 +572,12 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
 }  // namespace
 
 TfLiteRegistration Register_BATCH_MATMUL() {
-  return tflite::micro::RegisterOp(BatchMatMulInit, BatchMatMulPrepare,
-                                   BatchMatMulEval);
+  return tflite::micro::RegisterOp(
+      BatchMatMulInit,
+      [](TfLiteContext* context, TfLiteNode* node) {
+        return npu::PreparePlanNode(context, node, BatchMatMulPrepare);
+      },
+      BatchMatMulEval);
 }
 
 }  // namespace tflite

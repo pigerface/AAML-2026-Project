@@ -87,10 +87,14 @@ module PipelineCtrl(
     // RAS.v/Backend_top.v): the front end is being speculatively redirected
     // this cycle, so whatever ID currently holds from the OLD (pre-redirect)
     // fetch stream is wrong-path and must be squashed/not-consumed exactly
-    // like a real redirect_flush -- this is never 1 on the same cycle as
-    // redirect_flush (RAS.v's predict_valid_o is gated by the same EX_clear
-    // that redirect_flush drives, so a real flush this cycle forces it low).
+    // like a real redirect_flush. It can also be 1 on a redirect_flush
+    // cycle, where the flush wins (Backend_top.v, RAS.v).
     input  wire ras_redirect_valid_i,
+
+    // The registered redirect the frontend acts on this cycle
+    // (Backend_top.v fe_redirect_valid_r). The frontend still hands out
+    // old-path instructions on this cycle, so ID is squashed once more.
+    input  wire fe_redirect_pending_i,
 
     // ---- frontend handshake ----
     output wire req_inst_o,
@@ -129,8 +133,10 @@ assign EX_en    = ~EX_own_stall;
 // (see mem_confirmed_hit_i above). Otherwise (buffer empty, candidate is
 // non-mem and independent, or candidate is mem and the in-flight one is a
 // confirmed hit) admission proceeds even with mem_busy_i high.
+// A memory op in ID is admitted like any other instruction; it waits in
+// EX for MEM (Exec.v mem_accept_i), so the D-cache hit is off this path.
 wire admit_stall = EX_own_stall |
-    (mem_busy_i & (buffer_valid_i | (ID_is_mem_op_i & ~mem_confirmed_hit_i) | ID_load_use_hazard_i));
+    (mem_busy_i & (buffer_valid_i | ID_load_use_hazard_i));
 
 // EX_clear normally only squashes a wrong-path instruction after a redirect.
 // It also has to fire here whenever admission is blocked (above): with
@@ -143,22 +149,21 @@ wire admit_stall = EX_own_stall |
 // still working on. Deliberately mirrors admit_stall's condition, not plain
 // mem_busy_i: EX must NOT bubble merely because mem is busy any more, since
 // an admitted independent instruction has to be free to keep computing.
-assign EX_clear = redirect_flush |
-    (mem_busy_i & (buffer_valid_i | (ID_is_mem_op_i & ~mem_confirmed_hit_i) | ID_load_use_hazard_i));
+// Also on the cycle after a redirect (fe_redirect_pending_i), when ID
+// is not cleared until that cycle's edge (see ID_en below).
+assign EX_clear = redirect_flush | fe_redirect_pending_i |
+    (mem_busy_i & (buffer_valid_i | ID_load_use_hazard_i));
 
-// RAS-only clear: a pessimistic (never-less-restrictive) version of EX_clear
-// that drops the ~mem_confirmed_hit_i qualifier. mem_confirmed_hit_i only
-// ever RELAXES admission (lets a second mem op ride a confirmed hit's known,
-// fixed schedule) -- treating it as always-0 here can only make ras_clear_o
-// fire on a superset of the cycles the real EX_clear does, so RAS can never
-// double-fire (push/pop/predict twice) on a stale/frozen ID cycle the real
-// admission would have allowed through (see RAS.v's header comment for why
-// that would be unsafe). The only cost is a missed RAS push/predict on the
-// rare cycle a genuine call/return sits in ID at the exact moment a second
-// mem op is riding the confirmed-hit relaxation -- Backend_top.v's
-// EX_jalr_mispredicted already treats a stale/wrong RAS stack entry as a
-// safe, guaranteed-flush fallback, so this can only ever cost a prediction
-// opportunity, never a wrong execution result.
+// RAS-only clear: the mem-busy term of EX_clear, widened with ID_is_mem_op_i
+// and never qualified by mem_confirmed_hit_i, so it fires on every frozen-ID
+// cycle EX_clear's mem term covers and RAS never double-fires there (see
+// RAS.v). The only cost is a missed push/predict while a second mem op rides
+// the confirmed-hit relaxation; Backend_top.v's EX_jalr_mispredicted
+// fallback keeps that a lost prediction, never a wrong result.
+// Unlike EX_clear it has no redirect_flush (the branch compare is too
+// slow here) and no fe_redirect_pending_i. On a redirect_flush cycle RAS.v
+// undoes the wrong-path update (squash); on the next cycle ID reads as
+// invalid (Backend_top.v), so RAS cannot fire.
 //
 // The real payoff: mem_confirmed_hit_i is computed off dcache_hit_i, which
 // has to walk the dcache's tag/valid-array compare first -- the one deep,
@@ -167,16 +172,19 @@ assign EX_clear = redirect_flush |
 // bit. Dropping it removes that entire dcache-tag-compare depth from RAS's
 // clear/predict_valid_o/redirect_valid_o cone, which otherwise lands
 // directly on the frontend instruction buffer's wide CE fanout.
-assign ras_clear_o = redirect_flush |
+assign ras_clear_o =
     (mem_busy_i & (buffer_valid_i | ID_is_mem_op_i | ID_load_use_hazard_i));
 
 // ID_en must also assert on a flush for the usual reason: PipelineRegister's
 // clear is subordinate to en, so without this a wrong-path instruction
 // sitting in ID while otherwise stalled would never actually be squashed --
 // it would just sit frozen and be admitted once the unrelated stall cleared.
+// The registered redirect does this one cycle later instead, so the
+// branch compare is not on ID's enable or data. During that cycle
+// Backend_top.v reads ID as invalid; EX_clear keeps it out of EX.
 assign pc_en    = ~admit_stall;
-assign ID_en    = (~admit_stall) | redirect_flush;
-assign ID_clear = redirect_flush | ras_redirect_valid_i;
+assign ID_en    = (~admit_stall) | fe_redirect_pending_i;
+assign ID_clear = ras_redirect_valid_i | fe_redirect_pending_i;
 
 // EX_MEM_Reg is the EX/MEM boundary register for three cases now, not two:
 //  - hold:   mem_busy_reg_i high -- frozen, same as before (the in-flight mem
@@ -223,6 +231,9 @@ assign WB_clear = 1'b0;
 // squashes it from ever becoming a real instruction, and the frontend's
 // own ibuf_flush_o (driven by the same redirect_valid_o that carries this
 // RAS pulse) discards the rest of the buffer's wrong-path contents anyway.
-assign req_inst_o = inst_rdy_i & ID_en & ~redirect_flush;
+// No redirect term. With the frontend redirect registered, popping an
+// old-path entry on the redirect cycle is harmless: ID is squashed on this
+// cycle and the next, and the frontend flushes its buffer on the next cycle.
+assign req_inst_o = inst_rdy_i & ~admit_stall;
 
 endmodule

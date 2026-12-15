@@ -94,6 +94,7 @@ wire [31:0] MEM_result;
 wire [4:0]  MEM_rd;
 
 wire ID_reads_pending_load;
+wire mem_accept;
 wire mem_pending_now_or_soon, buffer_valid, buffer_pending_now_or_soon;
 
 // A RAS-predicted jalr (see RAS.v) only needs the real EX-verified flush
@@ -151,8 +152,8 @@ wire fencei_flush = EX_pc_valid_out && EX_done && EX_fetch_invalid_out;
 
 wire redirect_flush = control_mispredict | fencei_flush;
 
-// RAS speculative redirect -- see RAS.v's header comment for why this is
-// guaranteed mutually exclusive with redirect_flush firing the same cycle.
+// RAS speculative redirect. It can fire on a redirect_flush cycle;
+// redirect_flush then wins below and RAS.v undoes its update.
 wire ras_predict_valid;
 wire [31:0] ras_predict_pc;
 
@@ -167,12 +168,30 @@ wire EX_has_result = EX_done && EX_pc_valid_out && EX_is_impl_out;
 wire pc_en, ID_en, ID_clear, EX_en, EX_clear, MEM_en, MEM_clear, WB_en, WB_clear;
 wire ras_clear;
 
-assign redirect_valid_o = redirect_flush | ras_predict_valid;
-assign redirect_pc_o    = redirect_flush
-    ? (control_mispredict ? control_next_pc : EX_pc_p4_out)
-    : ras_predict_pc;
-
-assign invalidate_o = fencei_flush;
+// Everything the backend sends to the frontend is registered, so the
+// branch compare (and the D-cache hit) no longer reach the frontend's
+// instruction-buffer enables in the same cycle. The frontend sees each
+// redirect one cycle later; PipelineCtrl squashes ID once more on that cycle
+// (fe_redirect_pending_i), because the frontend still returns old-path
+// instructions until then. Cost: one cycle per redirect.
+reg        fe_redirect_valid_r, fe_invalidate_r;
+reg [31:0] fe_redirect_pc_r;
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+        fe_redirect_valid_r <= 1'b0;
+        fe_invalidate_r     <= 1'b0;
+        fe_redirect_pc_r    <= 32'd0;
+    end else begin
+        fe_redirect_valid_r <= redirect_flush | ras_predict_valid;
+        fe_invalidate_r     <= fencei_flush;
+        fe_redirect_pc_r    <= redirect_flush
+            ? (control_mispredict ? control_next_pc : EX_pc_p4_out)
+            : ras_predict_pc;
+    end
+end
+assign redirect_valid_o = fe_redirect_valid_r;
+assign redirect_pc_o    = fe_redirect_pc_r;
+assign invalidate_o     = fe_invalidate_r;
 
 // fence.i redirects/invalidates the I-cache from EX, but the stored code may still
 // sit dirty in the D-cache: block I-cache refills until MEM's clean_all walk is done.
@@ -189,12 +208,32 @@ assign ifetch_hold_o = fencei_wait;
 
 // Never allocate/train JALR in the predictor or BTB. Its dynamic target is
 // resolved by the forwarded ALU operands in EX on every execution.
-assign resolve_valid_o     = control_resolved && !EX_is_jalr;
-assign resolve_is_branch_o = control_resolved && EX_is_br_out;
-assign resolve_is_jump_o   = control_resolved && EX_is_j_out && !EX_is_jalr;
-assign resolve_taken_o     = control_taken;
-assign resolve_pc_o        = EX_pc_out;
-assign resolve_target_o    = control_target;
+// The predictor update is registered with the redirect (see above).
+reg        resolve_valid_r, resolve_is_branch_r, resolve_is_jump_r, resolve_taken_r;
+reg [31:0] resolve_pc_r, resolve_target_r;
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+        resolve_valid_r     <= 1'b0;
+        resolve_is_branch_r <= 1'b0;
+        resolve_is_jump_r   <= 1'b0;
+        resolve_taken_r     <= 1'b0;
+        resolve_pc_r        <= 32'd0;
+        resolve_target_r    <= 32'd0;
+    end else begin
+        resolve_valid_r     <= control_resolved && !EX_is_jalr;
+        resolve_is_branch_r <= control_resolved && EX_is_br_out;
+        resolve_is_jump_r   <= control_resolved && EX_is_j_out && !EX_is_jalr;
+        resolve_taken_r     <= control_taken;
+        resolve_pc_r        <= EX_pc_out;
+        resolve_target_r    <= control_target;
+    end
+end
+assign resolve_valid_o     = resolve_valid_r;
+assign resolve_is_branch_o = resolve_is_branch_r;
+assign resolve_is_jump_o   = resolve_is_jump_r;
+assign resolve_taken_o     = resolve_taken_r;
+assign resolve_pc_o        = resolve_pc_r;
+assign resolve_target_o    = resolve_target_r;
 
 PipelineCtrl m_PipelineCtrl(
     .redirect_flush (redirect_flush), .inst_rdy_i     (inst_rdy_i),
@@ -205,6 +244,7 @@ PipelineCtrl m_PipelineCtrl(
     .mem_confirmed_hit_i (mem_confirmed_hit),
     .ID_load_use_hazard_i (ID_reads_pending_load),
     .ras_redirect_valid_i (ras_predict_valid),
+    .fe_redirect_pending_i (fe_redirect_valid_r),
 
     .req_inst_o (req_inst_o),
     .pc_en      (pc_en),
@@ -215,7 +255,10 @@ PipelineCtrl m_PipelineCtrl(
     .ras_clear_o (ras_clear)
 );
 
-wire        ID_pc_valid_out;
+wire        ID_pc_valid_out, ID_pc_valid_reg;
+// ID still holds the wrong-path instruction on the cycle after a
+// redirect (PipelineCtrl.v clears it at that cycle's edge); it is invalid.
+assign ID_pc_valid_out = ID_pc_valid_reg & ~fe_redirect_valid_r;
 wire [31:0] ID_pc_out, ID_pc_p4_out, ID_inst_out, decode_imm;
 wire [4:0]  decode_rs1, decode_rs2, decode_rs3, decode_rd;
 wire [11:0] decode_csr_addr;
@@ -229,7 +272,7 @@ wire [31:0] inst_pc_p4 = inst_pc_i + 32'd4;
 Decode m_ID(
     .clk             (clk), .rst_n           (rst_n), .en              (ID_en), .clear           (ID_clear),
     .inst_valid_i    (inst_rdy_i), .pc_i            (inst_pc_i), .pc_p4_i         (inst_pc_p4), .inst_i          (inst_i),
-    .pc_valid_o      (ID_pc_valid_out), .pc_o            (ID_pc_out), .pc_p4_o         (ID_pc_p4_out), .inst_o          (ID_inst_out),
+    .pc_valid_o      (ID_pc_valid_reg), .pc_o            (ID_pc_out), .pc_p4_o         (ID_pc_p4_out), .inst_o          (ID_inst_out),
     .rs1_o           (decode_rs1), .rs2_o           (decode_rs2), .rs3_o           (decode_rs3), .rd_o            (decode_rd),
     .csr_addr_o      (decode_csr_addr), .imm_o           (decode_imm), .reg_wr_en_o     (reg_wr_en), .reg_w_sel_o     (reg_w_sel),
     .mem_wr_en_o     (mem_wr_en), .mem_rd_en_o     (mem_rd_en), .mem_ctrl_o      (mem_ctrl), .is_j_o          (is_j),
@@ -240,15 +283,13 @@ Decode m_ID(
 
 // en reuses EX_en so the stack only mutates -- and ras_predict_valid only
 // pulses -- on the exact cycle ID's content is genuinely captured into EX
-// (see RAS.v's header comment). clear uses ras_clear, a pessimistic version
-// of EX_clear with the mem_confirmed_hit_i-dependent (dcache-tag-compare-
-// depth) term dropped -- see PipelineCtrl.v's ras_clear_o comment for the
-// safety argument (never less restrictive than EX_clear, so no double-fire
-// risk; the only cost is an occasional missed prediction, never a wrong
-// execution result, since EX_jalr_mispredicted's fallback still applies).
+// (see RAS.v's header comment). clear uses ras_clear, EX_clear's mem-busy
+// term without any D-cache hit dependence (see PipelineCtrl.v ras_clear_o).
+// redirect_flush goes to squash instead of clear; RAS.v undoes the
+// wrong-path update on the next cycle.
 RAS m_RAS(
     .clk        (clk), .rst_n      (rst_n),
-    .en         (EX_en), .clear      (ras_clear),
+    .en         (EX_en), .clear      (ras_clear), .squash     (redirect_flush),
     .id_valid   (ID_pc_valid_out), .id_inst    (ID_inst_out),
     .id_rd      (decode_rd), .id_rs1     (decode_rs1),
     .id_pc_p4   (ID_pc_p4_out),
@@ -349,7 +390,7 @@ Exec m_EX(
 
     .EX_start_o       (EX_start), .MUL_DIV_start_o  (MUL_DIV_start), .NPU_start_o      (NPU_start_raw),
     .mem_req_o        (mem_req), .MUL_done_i       (MUL_done), .DIV_done_i       (DIV_done),
-    .NPU_done_i       (NPU_done),
+    .NPU_done_i       (NPU_done), .mem_accept_i     (mem_accept),
     .EX_done_o        (EX_done)
 );
 
@@ -612,10 +653,18 @@ wire        dcache_hit_o;
 wire [31:0] cdma_addr, cdma_wdata, cdma_data_i;
 wire        cdma_valid_i, cdma_rd_o, cdma_wr_o;
 
+// Fast-path classification (MEM.v's former dispatch_is_fast decode),
+// computed on the access EX is dispatching this cycle.
+wire EX_mem_misaligned =
+    ((EX_mem_addr_out[1:0] == 2'b11) & (EX_mem_ctrl_out[2:0] == 3'b010)) |
+    ((EX_mem_addr_out[1:0] != 2'b00) & (EX_mem_ctrl_out[2:0] == 3'b100));
+wire EX_mem_fast = (EX_mem_rd_en_out | EX_mem_wr_en_out) &
+    EX_mem_cacheable_out & ~EX_mem_misaligned;
+
 MEM m_MEM (
     .clk_i (clk), .rst_i (rst_n),
 
-    .req_i               (mem_req),
+    .req_i               (mem_req), .req_fast_i (EX_mem_fast),
 
     .reg_inst_i          (MEM_inst), .reg_rb_data_i       (MEM_rb_data),
     .reg_mem_rd_i        (MEM_mem_rd_en), .reg_mem_wr_i        (MEM_mem_wr_en),
@@ -627,7 +676,7 @@ MEM m_MEM (
     .mem_hit_o             (mem_hit),
 
     .mem_busy_o          (mem_busy),
-    .mem_confirmed_hit_o (mem_confirmed_hit),
+    .mem_confirmed_hit_o (mem_confirmed_hit), .mem_accept_o (mem_accept),
 
     .dcache_daddr_o      (mem_dcache_daddr), .dcache_data_o       (mem_dcache_data),
     .dcache_mask_o       (mem_dcache_mask), .dcache_req_rd_o     (mem_dcache_req_rd),

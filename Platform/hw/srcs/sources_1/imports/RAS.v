@@ -13,17 +13,15 @@
 // ~rd_is_link), so the "rd=link AND rs1=link" far-call case falls cleanly
 // into is_call only, never mistaken for a return.
 //
-// en/clear are the SAME EX_en/EX_clear Exec.v's own PipelineRegisters use --
-// reusing them (rather than re-deriving a departure condition) guarantees
-// the stack only mutates, and predict_valid_o only pulses, on the exact
-// cycle ID's content is genuinely captured into EX: never repeated across a
-// stall cycle (en=0 holds), and never fired for a wrong-path instruction
-// about to be squashed (redirect_flush forces clear=1, which also blocks
-// mem-busy-blocked admission via the same EX_clear expression -- see
-// PipelineCtrl.v). This is also what keeps predict_valid_o mutually
-// exclusive with the same-cycle EX-side redirect_flush in Backend_top.v: a
-// real redirect_flush this cycle implies clear=1, which forces
-// predict_valid_o=0 here regardless of what ID currently holds.
+// en is EX_en, so the stack only mutates, and predict_valid_o only pulses,
+// on the exact cycle ID's content is captured into EX: never repeated across
+// a stall cycle (en=0 holds). clear (PipelineCtrl.v ras_clear_o) blocks the
+// mem-busy cycles on which EX_clear keeps ID out of EX.
+// clear has no redirect_flush, whose branch compare is too slow here.
+// On a redirect_flush cycle (squash) a wrong-path instruction in ID may push,
+// pop or set predict_valid_o; Backend_top.v gives redirect_flush priority,
+// and the next cycle restores sp. ID reads as invalid on that cycle
+// (Backend_top.v), so nothing else updates sp.
 module RAS #(
     parameter DEPTH = 8
 )(
@@ -31,6 +29,7 @@ module RAS #(
     input  wire        rst_n,
     input  wire        en,
     input  wire        clear,
+    input  wire        squash,
 
     input  wire        id_valid,
     input  wire [31:0] id_inst,
@@ -46,6 +45,8 @@ localparam PTR_W = $clog2(DEPTH + 1);
 
 reg [31:0] stack [0:DEPTH-1];
 reg [PTR_W-1:0] sp; // number of entries currently on the stack
+reg [PTR_W-1:0] sp_prev; // sp before the squashed update
+reg             squash_r;
 
 wire is_jal      = (id_inst & `INST_JAL_MASK)  == `INST_JAL;
 wire is_jalr     = (id_inst & `INST_JALR_MASK) == `INST_JALR;
@@ -63,6 +64,8 @@ assign predict_pc_o    = stack[sp - 1'b1];
 always @(posedge clk or negedge rst_n) begin
     if (~rst_n) begin
         sp <= {PTR_W{1'b0}};
+    end else if (squash_r) begin
+        sp <= sp_prev;
     end else if (fire) begin
         if (is_call) begin
             // Silently saturate on overflow (deeper call nesting than
@@ -77,6 +80,18 @@ always @(posedge clk or negedge rst_n) begin
         end else if (is_return & (sp != {PTR_W{1'b0}})) begin
             sp <= sp - 1'b1;
         end
+    end
+end
+
+// A push above the top or a pop leaves entries 0..sp_prev-1 unchanged,
+// so restoring sp alone undoes the squashed update.
+always @(posedge clk or negedge rst_n) begin
+    if (~rst_n) begin
+        squash_r <= 1'b0;
+        sp_prev  <= {PTR_W{1'b0}};
+    end else begin
+        squash_r <= squash;
+        if (~squash_r) sp_prev <= sp;
     end
 end
 

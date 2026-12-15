@@ -45,6 +45,9 @@ module MEM
     // ---- EX's live one-shot dispatch pulse (mem_req) -- NOT the held output,
     // see header comment for why this one signal still comes straight from EX
     ,input           req_i
+    // EX's classification of the departing access as a fast-path one
+    // (aligned, cacheable, plain load/store), valid with req_i.
+    ,input           req_fast_i
 
     // ---- held request, straight off EX_MEM_Reg (valid for the entire
     // in-flight window, not just the dispatch cycle) --------------------
@@ -78,6 +81,13 @@ module MEM
     // slot is needed for this specific case the way an independent non-mem
     // instruction needs one.
     ,output          mem_confirmed_hit_o
+
+    // Registered "a memory op waiting in EX may depart this cycle".
+    // High when MEM was idle last cycle (no access busy or dispatched), or
+    // when the access dispatched last cycle was a fast-path hit (it retires
+    // this cycle). These are exactly the cycles the stock pipeline would let
+    // a memory op leave EX, so the timing of every access is unchanged.
+    ,output          mem_accept_o
 
     // ---- dcache_pro.v -----------------------------------------------------
     ,output  [31:0]  dcache_daddr_o
@@ -152,7 +162,16 @@ wire is_unaligned_half = (reg_mem_addr_i[1:0] == 2'b11) & (reg_mem_ctrl_i[2:0] =
 wire is_unaligned_word = (reg_mem_addr_i[1:0] != 2'b00) & (reg_mem_ctrl_i[2:0] == 3'b100); // lw/sw misaligned
 wire is_misaligned = is_unaligned_half | is_unaligned_word;
 
-wire dispatch_is_fast = req_p & is_plain_ldst & is_cacheable & ~is_misaligned;
+// Registered with req_p from EX's classification of the same access,
+// instead of being decoded here from EX_MEM_Reg's output. Same value, but it
+// is now a flip-flop, so the D-cache address mux and request no longer wait
+// for the decode.
+reg req_fast_p;
+always @(posedge clk_i or negedge rst_i) begin
+    if (~rst_i) req_fast_p <= 1'b0;
+    else        req_fast_p <= req_i & req_fast_i;
+end
+wire dispatch_is_fast = req_fast_p;
 
 // ---- fence.i: whole-D-cache writeback, handled here instead of in lsu.v ----
 wire dispatch_is_fencei = req_p & (reg_mem_ctrl_i == 4'b0110);
@@ -257,6 +276,18 @@ end
 // held version does exactly this and loses a third back-to-back load's
 // result; the single-cycle pulse throttles to one admission per handoff.
 assign mem_confirmed_hit_o = dispatch_is_fast & dcache_hit_i;
+
+reg mem_hit_r, mem_idle_r;
+always @(posedge clk_i or negedge rst_i) begin
+    if (~rst_i) begin
+        mem_hit_r  <= 1'b0;
+        mem_idle_r <= 1'b1;
+    end else begin
+        mem_hit_r  <= mem_confirmed_hit_o;
+        mem_idle_r <= ~mem_busy_p & ~req_i;
+    end
+end
+assign mem_accept_o = mem_hit_r | mem_idle_r;
 
 // ---- request-side mux: fast path drives dcache_pro.v, holding the address
 // for the whole in-flight window (needed for a HIT specifically: dcache_pro's

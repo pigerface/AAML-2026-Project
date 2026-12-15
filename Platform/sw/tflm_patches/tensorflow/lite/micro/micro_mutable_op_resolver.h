@@ -29,6 +29,7 @@ limitations under the License.
 #include "tensorflow/lite/micro/kernels/ethosu.h"
 #include "tensorflow/lite/micro/kernels/fully_connected.h"
 #include "tensorflow/lite/micro/kernels/micro_ops.h"
+#include "tensorflow/lite/micro/kernels/npu_eval.h"
 #include "tensorflow/lite/micro/kernels/pooling.h"
 #include "tensorflow/lite/micro/kernels/reduce.h"
 #include "tensorflow/lite/micro/kernels/softmax.h"
@@ -115,7 +116,9 @@ class MicroMutableOpResolver : public MicroOpResolver {
                       ParseAbs);
   }
 
-  TfLiteStatus AddAdd(const TfLiteRegistration& registration = Register_ADD()) {
+  TfLiteStatus AddAdd(
+      const TfLiteRegistration& registration =
+          npu::PlanKernel<Register_ADD>()) {
     return AddBuiltin(BuiltinOperator_ADD, registration, ParseAdd);
   }
 
@@ -163,7 +166,8 @@ class MicroMutableOpResolver : public MicroOpResolver {
   }
 
   TfLiteStatus AddCast() {
-    return AddBuiltin(BuiltinOperator_CAST, Register_CAST(), ParseCast);
+    return AddBuiltin(BuiltinOperator_CAST,
+                      npu::PlanKernel<Register_CAST>(), ParseCast);
   }
 
   TfLiteStatus AddCeil() {
@@ -208,7 +212,8 @@ class MicroMutableOpResolver : public MicroOpResolver {
   }
 
   TfLiteStatus AddDequantize() {
-    return AddBuiltin(BuiltinOperator_DEQUANTIZE, tflite::Register_DEQUANTIZE(),
+    return AddBuiltin(BuiltinOperator_DEQUANTIZE,
+                      npu::PlanPrepareKernel<tflite::Register_DEQUANTIZE>(),
                       ParseDequantize);
   }
 
@@ -273,7 +278,8 @@ class MicroMutableOpResolver : public MicroOpResolver {
   }
 
   TfLiteStatus AddGather() {
-    return AddBuiltin(BuiltinOperator_GATHER, tflite::Register_GATHER(),
+    return AddBuiltin(BuiltinOperator_GATHER,
+                      npu::PlanKernel<tflite::Register_GATHER>(),
                       ParseGather);
   }
 
@@ -376,7 +382,8 @@ class MicroMutableOpResolver : public MicroOpResolver {
   }
 
   TfLiteStatus AddMean() {
-    return AddBuiltin(BuiltinOperator_MEAN, Register_MEAN(), ParseReducer);
+    return AddBuiltin(BuiltinOperator_MEAN,
+                      npu::PlanKernel<Register_MEAN>(), ParseReducer);
   }
 
   TfLiteStatus AddMinimum() {
@@ -384,7 +391,9 @@ class MicroMutableOpResolver : public MicroOpResolver {
                       tflite::ops::micro::Register_MINIMUM(), ParseMinimum);
   }
 
-  TfLiteStatus AddMul(const TfLiteRegistration& registration = Register_MUL()) {
+  TfLiteStatus AddMul(
+      const TfLiteRegistration& registration =
+          npu::PlanKernel<Register_MUL>()) {
     return AddBuiltin(BuiltinOperator_MUL, registration, ParseMul);
   }
 
@@ -416,7 +425,8 @@ class MicroMutableOpResolver : public MicroOpResolver {
   }
 
   TfLiteStatus AddQuantize() {
-    return AddBuiltin(BuiltinOperator_QUANTIZE, Register_QUANTIZE(),
+    return AddBuiltin(BuiltinOperator_QUANTIZE,
+                      npu::PlanKernel<Register_QUANTIZE>(),
                       ParseQuantize);
   }
 
@@ -441,7 +451,8 @@ class MicroMutableOpResolver : public MicroOpResolver {
 
   TfLiteStatus AddReshape() {
     return AddBuiltin(BuiltinOperator_RESHAPE,
-                      tflite::ops::micro::Register_RESHAPE(), ParseReshape);
+                      npu::PlanKernel<tflite::ops::micro::Register_RESHAPE>(),
+                      ParseReshape);
   }
 
   TfLiteStatus AddResizeBilinear() {
@@ -462,7 +473,8 @@ class MicroMutableOpResolver : public MicroOpResolver {
 
   TfLiteStatus AddRsqrt() {
     return AddBuiltin(BuiltinOperator_RSQRT,
-                      tflite::ops::micro::Register_RSQRT(), ParseRsqrt);
+                      npu::PlanKernel<tflite::ops::micro::Register_RSQRT>(),
+                      ParseRsqrt);
   }
 
   TfLiteStatus AddSelectV2() {
@@ -484,7 +496,8 @@ class MicroMutableOpResolver : public MicroOpResolver {
   }
 
   TfLiteStatus AddSoftmax(
-      const TfLiteRegistration& registration = Register_SOFTMAX()) {
+      const TfLiteRegistration& registration =
+          npu::PlanKernel<Register_SOFTMAX>()) {
     return AddBuiltin(BuiltinOperator_SOFTMAX, registration, ParseSoftmax);
   }
 
@@ -525,18 +538,19 @@ class MicroMutableOpResolver : public MicroOpResolver {
 
   TfLiteStatus AddSquaredDifference() {
     return AddBuiltin(BuiltinOperator_SQUARED_DIFFERENCE,
-                      tflite::Register_SQUARED_DIFFERENCE(),
+                      npu::PlanKernel<tflite::Register_SQUARED_DIFFERENCE>(),
                       ParseSquaredDifference);
   }
 
   TfLiteStatus AddStridedSlice() {
     return AddBuiltin(BuiltinOperator_STRIDED_SLICE,
-                      tflite::ops::micro::Register_STRIDED_SLICE(),
+                      npu::PlanKernel<tflite::ops::micro::Register_STRIDED_SLICE>(),
                       ParseStridedSlice);
   }
 
   TfLiteStatus AddSub() {
-    return AddBuiltin(BuiltinOperator_SUB, tflite::Register_SUB(), ParseSub);
+    return AddBuiltin(BuiltinOperator_SUB,
+                      npu::PlanKernel<tflite::Register_SUB>(), ParseSub);
   }
 
 /*
@@ -551,7 +565,8 @@ class MicroMutableOpResolver : public MicroOpResolver {
   }
 
   TfLiteStatus AddTanh() {
-    return AddBuiltin(BuiltinOperator_TANH, tflite::ops::micro::Register_TANH(),
+    return AddBuiltin(BuiltinOperator_TANH,
+                      npu::PlanKernel<tflite::ops::micro::Register_TANH>(),
                       ParseTanh);
   }
 
@@ -561,7 +576,8 @@ class MicroMutableOpResolver : public MicroOpResolver {
   }
 
   TfLiteStatus AddTranspose() {
-    return AddBuiltin(BuiltinOperator_TRANSPOSE, Register_TRANSPOSE(),
+    return AddBuiltin(BuiltinOperator_TRANSPOSE,
+                      npu::PlanKernel<Register_TRANSPOSE>(),
                       ParseTranspose);
   }
 

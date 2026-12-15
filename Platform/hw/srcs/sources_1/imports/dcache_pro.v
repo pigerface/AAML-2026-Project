@@ -1,25 +1,8 @@
 `timescale 1ns / 1ps
-//////////////////////////////////////////////////////////////////////////////////
-// Company: 
-// Engineer: 
-// 
-// Create Date: 2025/11/07 00:36:46
-// Design Name: 
-// Module Name: dcache_pro
-// Project Name: 
-// Target Devices: 
-// Tool Versions: 
-// Description: 
-// 
-// Dependencies: 
-// 
-// Revision:
-// Revision 0.01 - File Created
-// Additional Comments:
-// 
-//////////////////////////////////////////////////////////////////////////////////
 
-
+// Two-way write-back D-cache. CPU requests look up a word in IDLE. Misses
+// transfer whole lines over the memory interface, then retry in RECOMP.
+// fence.i walks all sets and writes back dirty lines before pulsing done.
 module dcache_pro(
     input clk,
     input rst_n,
@@ -74,7 +57,6 @@ module dcache_pro(
 	reg vld_i;
 	reg dty_i;
 	wire dty_0,dty_1;
-    reg [17:0]cache_tag_i;
     reg [8:0]cache_idx_i;
     reg [2:0]cache_ofs_i; 
 	reg [3:0]cache_mask;
@@ -92,7 +74,7 @@ module dcache_pro(
 	
 	// hold signal //
 	reg hold_cpu_wr;
-    reg [17:0]hold_tag_i;
+    reg [17:0]hold_tag_i;  // Tag written to the victim way on refill.
     reg [8:0]hold_idx_i;
     reg [2:0]hold_word_ofs;
     reg [31:0]hold_data_i;
@@ -115,8 +97,12 @@ module dcache_pro(
     // hit_miss & replacement policy //
     reg data_o_sel;
 	wire vld_0,vld_1;
-    wire match1 = vld_1 & (tag_i == tag_1);
-    wire match0 = vld_0 & (tag_i == tag_0);
+    // Only the CPU address drives this asynchronous lookup. While a refill
+    // or fence owns cache_idx_i, the CPU port still describes its live set.
+    wire [17:0] lookup_tag0, lookup_tag1;
+    wire lookup_vld0, lookup_vld1;
+    wire match1 = lookup_vld1 & (tag_i == lookup_tag1);
+    wire match0 = lookup_vld0 & (tag_i == lookup_tag0);
 	wire match = match0 | match1;
 	wire comp_mode = cpu_req_rd | cpu_req_wr;
     wire hit =  comp_mode & match;
@@ -181,8 +167,8 @@ module dcache_pro(
 			hold_match0      <= 0;
             hold_match1      <= 0;end
 		else if(cs == IDLE)begin 
-			hold_tag0        <= tag_0;
-			hold_tag1        <= tag_1;
+			hold_tag0        <= lookup_tag0;
+			hold_tag1        <= lookup_tag1;
 			hold_cpu_wr      <=  cpu_req_wr;
             hold_tag_i       <=  tag_i;
             hold_idx_i       <=  idx_i;
@@ -333,56 +319,48 @@ module dcache_pro(
 	// Define cache input
 	always@(*)begin
 		if(cs == IDLE)begin
-			cache_tag_i = tag_i;
 			cache_idx_i = idx_i;
 			cache_ofs_i = word_ofs_i;
 			cache_mask = mask_i;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = cpu_data_i;end
 		else if(cs == WM)begin //RO cache, tag & data
-			cache_tag_i = hold_tag_i;
 			cache_idx_i = hold_idx_i;
 			cache_ofs_i = 0;
 			cache_mask = 0;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = 0;end
 		else if(cs == WMEND)begin
-			cache_tag_i = hold_tag_i;
 			cache_idx_i = hold_idx_i;
 			cache_ofs_i = 0;
 			cache_mem_data_i = rm_data;
 			cache_mask = 0;
 			cache_cpu_data_i = 0;end
 		else if(cs == RM)begin
-			cache_tag_i = hold_tag_i;
 			cache_idx_i = hold_idx_i;
 			cache_ofs_i = 0;
 			cache_mem_data_i = rm_data;
 			cache_mask = 0;
 			cache_cpu_data_i = 0;end
 		else if(cs == RMEND)begin
-			cache_tag_i = hold_tag_i;
 			cache_idx_i = hold_idx_i;
 			cache_ofs_i = 0;
 			cache_mask = 0;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = 0;end	
 		else if(cs == CL_SCAN || cs == CL_WM || cs == CL_WMEND)begin
-			cache_tag_i = walk_tag;
 			cache_idx_i = walk_idx;
 			cache_ofs_i = 0;
 			cache_mask = 0;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = 0;end
 		else if(cs == RECOMP)begin
-			cache_tag_i = hold_tag_i;
 			cache_idx_i = hold_idx_i;
 			cache_ofs_i = hold_word_ofs;
 			cache_mask = hold_mask;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = hold_data_i;end
 		else begin
-			cache_tag_i = 0;
 			cache_idx_i = 0;
 			cache_ofs_i = 0;
 			cache_mask = 0;
@@ -424,15 +402,19 @@ module dcache_pro(
 	// output logic
     assign dcache_rdy_o = (cs == IDLE);
     
-    // always@(posedge clk or negedge rst_n)begin
-        // if(!rst_n)
-            // data_o_sel <= 0;
-        // else 
-			// data_o_sel <= match1;
-    // end
+    // Timing fix: the way is chosen by the match registered on the cycle that
+    // issued the BRAM read (an IDLE hit, or RECOMP, where the lookup already
+    // sees the refilled tag), so the tag compare is off the load-data path.
+    // Same way as the live match1 on every load response.
+    always@(posedge clk or negedge rst_n)begin
+        if(!rst_n)
+            data_o_sel <= 0;
+        else 
+			data_o_sel <= match1;
+    end
     
     always@(*)begin
-            cpu_data_o = match1 ? cpu_data_o1 : cpu_data_o0;
+            cpu_data_o = data_o_sel ? cpu_data_o1 : cpu_data_o0;
     end
 	
 	always@(posedge clk or negedge rst_n)begin
@@ -456,7 +438,10 @@ module dcache_pro(
 		.vld_i(vld_i),
 		.dty_i(dty_i),
         .mask(cache_mask),
-        .tag_i(cache_tag_i),
+        .tag_i(hold_tag_i),
+        .lookup_index(idx_i),
+        .lookup_vld(lookup_vld0),
+        .lookup_tag(lookup_tag0),
         .index(cache_idx_i),
         .word_offset(cache_ofs_i),
         .cpu_data_i(cache_cpu_data_i),
@@ -477,7 +462,10 @@ module dcache_pro(
 		.vld_i(vld_i),
 		.dty_i(dty_i),
         .mask(cache_mask),
-        .tag_i(cache_tag_i),
+        .tag_i(hold_tag_i),
+        .lookup_index(idx_i),
+        .lookup_vld(lookup_vld1),
+        .lookup_tag(lookup_tag1),
         .index(cache_idx_i),
         .word_offset(cache_ofs_i),
         .cpu_data_i(cache_cpu_data_i),

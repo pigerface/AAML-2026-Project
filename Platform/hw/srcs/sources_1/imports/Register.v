@@ -13,11 +13,17 @@ module Register #(parameter sp_init = 65536) (
     output [31:0] rd_data2_o
 );
     reg [31:0] regs [0:31];
-    
-    assign rd_data1_o = regs[rs1];
-    assign rd_data2_o = regs[rs2];
 
-    always @(negedge clk, negedge rst_n) begin
+    // Timing fix: written on posedge instead of negedge. The bypass gives
+    // the same write-through the negedge write gave: a reader in ID sees the
+    // value WB is writing in this same cycle. Removes the half-cycle paths
+    // (WB -> regs, regs -> EX, reset recovery on regs).
+    wire wr_hit1 = wr_en && (rd != 5'd0) && (rd == rs1);
+    wire wr_hit2 = wr_en && (rd != 5'd0) && (rd == rs2);
+    assign rd_data1_o = wr_hit1 ? data_i : regs[rs1];
+    assign rd_data2_o = wr_hit2 ? data_i : regs[rs2];
+
+    always @(posedge clk, negedge rst_n) begin
         if(~rst_n) begin
             regs[0] <= 0; regs[1] <= 0; regs[2] <= sp_init; regs[3] <= 0;
             regs[4] <= 0; regs[5] <= 0; regs[6] <= 0; regs[7] <= 0;
